@@ -1,3 +1,4 @@
+// 2026-12-19
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -11,7 +12,36 @@ void main() {
   });
 
   tearDown(() async {
+    DiskScanner.partialInterval = const Duration(seconds: 5);
     await tmp.delete(recursive: true);
+  });
+
+  test('reports the growing tree while scanning', () async {
+    File('${tmp.path}/a.bin').writeAsBytesSync(List.filled(1000, 0));
+    for (final dir in ['one', 'two']) {
+      Directory('${tmp.path}/$dir/deep').createSync(recursive: true);
+      File('${tmp.path}/$dir/b.bin').writeAsBytesSync(List.filled(2000, 0));
+      File('${tmp.path}/$dir/deep/c.bin').writeAsBytesSync(List.filled(3000, 0));
+    }
+
+    DiskScanner.partialInterval = Duration.zero;
+    final partials = <FileNode>[];
+    final result = await DiskScanner()
+        .scanDirectory(tmp.path, onPartial: partials.add);
+
+    expect(result!.rootNode.size, 11000);
+    expect(partials, isNotEmpty);
+    var previous = 0;
+    for (final partial in partials) {
+      expect(partial.path, tmp.path);
+      // Never shrinks, never exceeds the final size, and its slices add up.
+      expect(partial.size, greaterThanOrEqualTo(previous));
+      expect(partial.size, lessThanOrEqualTo(11000));
+      expect(partial.children.fold<int>(0, (sum, c) => sum + c.size),
+          partial.size);
+      previous = partial.size;
+    }
+    expect(partials.last.size, greaterThan(0));
   });
 
   test('sums sizes and counts files/folders correctly', () async {

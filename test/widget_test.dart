@@ -1,4 +1,4 @@
-// 2026-12-18
+// 2026-12-19
 import 'dart:convert';
 import 'dart:io';
 
@@ -55,6 +55,9 @@ void main() {
         rootPath: '/data',
         rootNode: root,
         totalSize: 300,
+        totalFiles: 7,
+        diskTotalSpace: 1000,
+        diskFreeSpace: 400,
       );
       Directory('${docs.path}/diskpie_snapshots').createSync();
       File('${docs.path}/diskpie_snapshots/pie_data.json')
@@ -86,6 +89,11 @@ void main() {
       await start(tester, const Size(1280, 720));
       await tester.tap(find.text('pie_data'));
       await tester.pumpAndSettle();
+
+      // Stats stored with the snapshot are shown again.
+      expect(find.text('Total Size'), findsOneWidget);
+      expect(find.text('Disk Size'), findsOneWidget);
+      expect(find.text('7'), findsOneWidget);
 
       // Alone, the pie sits beside the list.
       expect(tester.getCenter(find.byType(PieChart)).dx,

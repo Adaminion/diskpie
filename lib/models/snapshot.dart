@@ -1,4 +1,4 @@
-// 2026-12-18
+// 2026-12-19
 import 'package:intl/intl.dart';
 
 import '../scanner.dart';
@@ -23,6 +23,13 @@ class Snapshot {
   final int totalFolders;
   final int totalSize;
 
+  /// Size and free space of the disk at scan time; null in older snapshots.
+  final int? diskTotalSpace;
+  final int? diskFreeSpace;
+
+  /// True when the scan covered a whole volume.
+  final bool isVolumeRoot;
+
   Snapshot({
     required this.id,
     required this.scanDate,
@@ -32,6 +39,9 @@ class Snapshot {
     this.totalFiles = 0,
     this.totalFolders = 0,
     this.totalSize = 0,
+    this.diskTotalSpace,
+    this.diskFreeSpace,
+    this.isVolumeRoot = false,
   });
 
   Map<String, dynamic> toJson() {
@@ -44,6 +54,9 @@ class Snapshot {
       'totalFiles': totalFiles,
       'totalFolders': totalFolders,
       'totalSize': totalSize,
+      'diskTotalSpace': diskTotalSpace,
+      'diskFreeSpace': diskFreeSpace,
+      'isVolumeRoot': isVolumeRoot,
     };
   }
 
@@ -57,6 +70,9 @@ class Snapshot {
       totalFiles: json['totalFiles'] ?? 0,
       totalFolders: json['totalFolders'] ?? 0,
       totalSize: json['totalSize'] ?? 0,
+      diskTotalSpace: json['diskTotalSpace'],
+      diskFreeSpace: json['diskFreeSpace'],
+      isVolumeRoot: json['isVolumeRoot'] ?? false,
     );
   }
 }

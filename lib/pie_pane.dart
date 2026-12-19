@@ -1,4 +1,4 @@
-// 2026-12-18
+// 2026-12-19
 import 'dart:io';
 import 'dart:math';
 
@@ -42,6 +42,8 @@ class _PiePaneState extends State<PiePane> {
 
   FileNode? _liveRootNode; // Holds the result of a fresh scan
   FileNode? _snapshotRootNode; // Holds the loaded snapshot
+  Snapshot? _snapshot; // The snapshot being viewed, for its stored stats
+  FileNode? _partialRootNode; // What a running scan has found so far
   bool _isViewingSnapshot = false;
   
   // Interaction State
@@ -81,7 +83,36 @@ class _PiePaneState extends State<PiePane> {
   static const String _kOutsideScanName = "Outside Scan";
 
   // Returns the node currently being displayed
-  FileNode? get _displayRootNode => _isViewingSnapshot ? _snapshotRootNode : _liveRootNode;
+  FileNode? get _displayRootNode => _isLoading
+      ? _partialRootNode
+      : _isViewingSnapshot
+          ? _snapshotRootNode
+          : _liveRootNode;
+
+  // Disk stats that belong to what is displayed: stored ones for a snapshot.
+  DiskUsage? get _displayUsage {
+    if (_isLoading) return null;
+    if (!_isViewingSnapshot) return _currentDiskUsage;
+    final total = _snapshot?.diskTotalSpace;
+    final free = _snapshot?.diskFreeSpace;
+    if (total == null || free == null) return null;
+    return DiskUsage(totalSpace: total, freeSpace: free);
+  }
+
+  bool get _displayIsVolumeRoot => _isViewingSnapshot
+      ? (_snapshot?.isVolumeRoot ?? false)
+      : _scanIsVolumeRoot;
+
+  void _viewSnapshot(Snapshot s) {
+    setState(() {
+      _snapshot = s;
+      _snapshotRootNode = s.rootNode;
+      _isViewingSnapshot = true;
+      _snapshotId = s.id;
+      _scanStatusMessage =
+          "Viewing Snapshot: ${s.id} (${DateFormat.yMMMd().add_jm().format(s.scanDate)})";
+    });
+  }
 
   // Processed children for display (Files grouped)
   List<FileNode> get _processedChildren {
@@ -109,8 +140,8 @@ class _PiePaneState extends State<PiePane> {
 
     // For a whole-volume scan, complete the pie so it represents the entire
     // disk: scanned content + space the scan couldn't see + free space.
-    final usage = _currentDiskUsage;
-    if (_scanIsVolumeRoot && !_isViewingSnapshot && usage != null) {
+    final usage = _displayUsage;
+    if (_displayIsVolumeRoot && usage != null) {
       final outside = usage.usedSpace - root.size;
       if (outside > usage.usedSpace ~/ 100) {
         folders.add(FileNode(path: "", name: _kOutsideScanName, size: outside, isFile: true));
@@ -178,6 +209,9 @@ class _PiePaneState extends State<PiePane> {
       totalFiles: _scannedFileCount,
       totalFolders: _scannedFolderCount,
       totalSize: _liveRootNode!.size,
+      diskTotalSpace: _currentDiskUsage?.totalSpace,
+      diskFreeSpace: _currentDiskUsage?.freeSpace,
+      isVolumeRoot: _scanIsVolumeRoot,
     );
 
     await _snapshotService.saveSnapshot(snapshot);
@@ -258,12 +292,7 @@ class _PiePaneState extends State<PiePane> {
                         onTap: () {
                           // Load snapshot
                           if (!mounted) return;
-                          setState(() {
-                            _snapshotRootNode = s.rootNode;
-                            _isViewingSnapshot = true;
-                            _snapshotId = s.id;
-                            _scanStatusMessage = "Viewing Snapshot: ${s.id}";
-                          });
+                          _viewSnapshot(s);
                           Navigator.pop(context);
                         },
                       );
@@ -280,6 +309,7 @@ class _PiePaneState extends State<PiePane> {
     setState(() {
       _isViewingSnapshot = false;
       _snapshotRootNode = null;
+      _snapshot = null;
 
       if (_liveRootNode != null) {
         _scanStatusMessage = "Returned to Live Scan";
@@ -298,6 +328,8 @@ class _PiePaneState extends State<PiePane> {
       _scanCurrentPath = '';
       _isViewingSnapshot = false;
       _snapshotRootNode = null;
+      _snapshot = null;
+      _partialRootNode = null;
       _currentDiskUsage = null;
       _scanStatusMessage = null;
     });
@@ -336,10 +368,11 @@ class _PiePaneState extends State<PiePane> {
       context: context,
       position: RelativeRect.fromLTRB(position.dx, position.dy, position.dx, position.dy),
       items: [
-        const PopupMenuItem(
-          value: 'scan',
-          child: Text('Scan this folder now'),
-        ),
+        if (!_isLoading) // one scan at a time per pie
+          const PopupMenuItem(
+            value: 'scan',
+            child: Text('Scan this folder now'),
+          ),
         PopupMenuItem(
           value: 'explorer',
           child: Text(Platform.isMacOS
@@ -446,7 +479,8 @@ class _PiePaneState extends State<PiePane> {
   }
 
   Widget _buildBody() {
-    if (_isLoading) {
+    // Until the first partial result arrives there is nothing to draw.
+    if (_isLoading && _partialRootNode == null) {
       return Center(
         child: SingleChildScrollView(child: Column(
           mainAxisAlignment: MainAxisAlignment.center,
@@ -500,7 +534,7 @@ class _PiePaneState extends State<PiePane> {
         // Info Header
         Container(
           padding: const EdgeInsets.all(12),
-          color: _isViewingSnapshot ? Colors.amber.shade100 : Colors.grey.shade200,
+          color: _isViewingSnapshot && !_isLoading ? Colors.amber.shade100 : Colors.grey.shade200,
           width: double.infinity,
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -516,43 +550,32 @@ class _PiePaneState extends State<PiePane> {
                     style: const TextStyle(color: Colors.blueGrey),
                   ),
                 ),
+              if (_isLoading) ...[
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        "Scanning... $_scannedCount items so far. $_scanCurrentPath",
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(color: Colors.teal),
+                      ),
+                    ),
+                    TextButton.icon(
+                      onPressed: () => _scanner.cancel(),
+                      icon: const Icon(Icons.stop, size: 18),
+                      label: const Text("Cancel"),
+                    ),
+                  ],
+                ),
+                const LinearProgressIndicator(minHeight: 2),
+              ],
             ],
           ),
         ),
         
-        // Stats Header
-        if (_currentDiskUsage != null && !_isViewingSnapshot)
-          Container(
-            color: Colors.white,
-            width: double.infinity,
-            padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 16),
-            child: Wrap(
-              spacing: 24,
-              runSpacing: 8,
-              children: [
-                _buildStatItem("Disk Size", formatBytes(_currentDiskUsage!.totalSpace)),
-                _buildStatItem("Used", formatBytes(_currentDiskUsage!.usedSpace)),
-                _buildStatItem("Free", "${_currentDiskUsage!.freePercentage.toStringAsFixed(1)}%"),
-                _buildStatItem("This Scan", formatBytes(_displayRootNode!.size)),
-                // When a whole volume was scanned, show how much used space the
-                // scan couldn't see (Trash, system folders, no-permission items)
-                // so the numbers reconcile with Finder/Explorer.
-                if (_scanIsVolumeRoot &&
-                    _currentDiskUsage!.usedSpace - _displayRootNode!.size >
-                        _currentDiskUsage!.usedSpace ~/ 100) ...[
-                    Tooltip(
-                    message:
-                        "Used space on this volume that the scan couldn't see:\nTrash, system folders, or items without read permission.",
-                    child: _buildStatItem(
-                      "Outside Scan",
-                      formatBytes(_currentDiskUsage!.usedSpace - _displayRootNode!.size),
-                    ),
-                  ),
-                ],
-              ],
-            ),
-          ),
-        
+        _buildStats(),
+
         // Main Content: pie beside the list when wide, above it when narrow
         Expanded(
           child: LayoutBuilder(
@@ -815,12 +838,7 @@ class _PiePaneState extends State<PiePane> {
                                         leading: const Icon(Icons.pie_chart_outline, size: 18),
                                         dense: true,
                                         onTap: () {
-                                          setState(() {
-                                            _snapshotRootNode = s.rootNode;
-                                            _isViewingSnapshot = true;
-                                            _snapshotId = s.id;
-                                            _scanStatusMessage = "Viewing Snapshot: ${s.id}";
-                                          });
+                                          _viewSnapshot(s);
                                         },
                                       );
                                     },
@@ -849,6 +867,9 @@ class _PiePaneState extends State<PiePane> {
     try {
       final result = await _scanner.scanDirectory(
         path,
+        onPartial: (partialRoot) {
+          if (mounted) setState(() => _partialRootNode = partialRoot);
+        },
         onProgress: (progress) {
           if (mounted) {
             setState(() {
@@ -920,6 +941,7 @@ class _PiePaneState extends State<PiePane> {
       if (mounted) {
         setState(() {
           _isLoading = false;
+          _partialRootNode = null;
         });
       }
     }
@@ -936,6 +958,42 @@ class _PiePaneState extends State<PiePane> {
     return norm(a) == norm(b);
   }
 
+
+  Widget _buildStats() {
+    final root = _displayRootNode!;
+    final usage = _displayUsage;
+    final files = _isViewingSnapshot ? (_snapshot?.totalFiles ?? 0) : _scannedFileCount;
+    final folders = _isViewingSnapshot ? (_snapshot?.totalFolders ?? 0) : _scannedFolderCount;
+    final outside = usage == null ? 0 : usage.usedSpace - root.size;
+    return Container(
+      color: Colors.white,
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 16),
+      child: Wrap(
+        spacing: 24,
+        runSpacing: 8,
+        children: [
+          _buildStatItem(_isLoading ? "Scanned So Far" : "Total Size", formatBytes(root.size)),
+          if (!_isLoading && files > 0) _buildStatItem("Files", "$files"),
+          if (!_isLoading && folders > 0) _buildStatItem("Folders", "$folders"),
+          if (usage != null) ...[
+            _buildStatItem("Disk Size", formatBytes(usage.totalSpace)),
+            _buildStatItem("Disk Used", formatBytes(usage.usedSpace)),
+            _buildStatItem("Disk Free", "${usage.freePercentage.toStringAsFixed(1)}%"),
+            // When a whole volume was scanned, show how much used space the
+            // scan couldn't see (Trash, system folders, no-permission items)
+            // so the numbers reconcile with Finder/Explorer.
+            if (_displayIsVolumeRoot && outside > usage.usedSpace ~/ 100)
+              Tooltip(
+                message:
+                    "Used space on this volume that the scan couldn't see:\nTrash, system folders, or items without read permission.",
+                child: _buildStatItem("Outside Scan", formatBytes(outside)),
+              ),
+          ],
+        ],
+      ),
+    );
+  }
 
   Widget _buildStatItem(String label, String value) {
     return Column(

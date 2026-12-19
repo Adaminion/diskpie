@@ -1,3 +1,4 @@
+// 2026-12-19
 import 'dart:async';
 import 'dart:io';
 import 'dart:isolate';
@@ -94,12 +95,16 @@ class DiskScanner {
 
   bool get isScanning => _isolate != null;
 
+  /// How often a running scan hands back the tree found so far.
+  static Duration partialInterval = const Duration(seconds: 5);
+
   /// Scans [path] on a background isolate so the UI never blocks.
   ///
   /// Returns null if the scan was cancelled via [cancel].
   Future<ScanResult?> scanDirectory(
     String path, {
     void Function(ScanProgress progress)? onProgress,
+    void Function(FileNode partialRoot)? onPartial,
   }) async {
     if (_isolate != null) {
       throw StateError("A scan is already in progress");
@@ -111,7 +116,7 @@ class DiskScanner {
     try {
       _isolate = await Isolate.spawn(
         _scanIsolateEntry,
-        (path, port.sendPort),
+        (path, port.sendPort, partialInterval.inMilliseconds),
         onExit: port.sendPort,
       );
     } catch (e) {
@@ -122,6 +127,8 @@ class DiskScanner {
     port.listen((message) {
       if (message is ScanProgress) {
         onProgress?.call(message);
+      } else if (message is FileNode) {
+        onPartial?.call(message);
       } else if (message is ScanResult) {
         if (!completer.isCompleted) completer.complete(message);
       } else if (message is _ScanError) {
@@ -150,10 +157,39 @@ class DiskScanner {
   }
 }
 
-void _scanIsolateEntry((String, SendPort) args) {
-  final (path, port) = args;
+const _maxItemsPerFolder = 20;
+
+/// Sorts by size and folds everything past the largest items into "Others".
+List<FileNode> _collapse(List<FileNode> children) {
+  children.sort((a, b) => b.size.compareTo(a.size));
+  if (children.length <= _maxItemsPerFolder) return children;
+
+  final topChildren = children.take(_maxItemsPerFolder).toList();
+  final othersSize = children
+      .skip(_maxItemsPerFolder)
+      .fold<int>(0, (sum, item) => sum + item.size);
+
+  if (othersSize > 0) {
+    topChildren.add(FileNode(
+      path: "",
+      name: "Others (${children.length - _maxItemsPerFolder} items)",
+      size: othersSize,
+      isFile: true,
+      children: [],
+    ));
+  }
+  return topChildren;
+}
+
+String _nameOf(String path) {
+  final baseName = p.basename(path);
+  return baseName.isNotEmpty ? baseName : path;
+}
+
+void _scanIsolateEntry((String, SendPort, int) args) {
+  final (path, port, partialIntervalMs) = args;
   try {
-    final result = _scanSync(path, port);
+    final result = _scanSync(path, port, partialIntervalMs);
     // Isolate.exit hands the result to the main isolate without copying.
     Isolate.exit(port, result);
   } catch (e) {
@@ -161,24 +197,58 @@ void _scanIsolateEntry((String, SendPort) args) {
   }
 }
 
-ScanResult _scanSync(String rootPath, SendPort port) {
+ScanResult _scanSync(String rootPath, SendPort port, int partialIntervalMs) {
   if (!Directory(rootPath).existsSync()) {
     throw ScanException("Directory does not exist: $rootPath");
   }
 
-  const maxItemsPerFolder = 20;
   const progressIntervalMs = 100;
 
   int itemCount = 0;
   int fileCount = 0;
   int folderCount = 0;
   int skippedCount = 0;
+  int scannedBytes = 0;
+
+  // State of the top level, for partial results: the entries already finished,
+  // and the folder currently being walked with the byte count at its start.
+  final rootChildren = <FileNode>[];
+  String? currentTopDir;
+  int bytesBeforeTopDir = 0;
+  int lastPartialMs = 0;
 
   final throttle = Stopwatch()..start();
   // Negative start so the very first entity reports immediately.
   int lastProgressMs = -progressIntervalMs;
 
+  void reportPartial() {
+    if (throttle.elapsedMilliseconds - lastPartialMs < partialIntervalMs) {
+      return;
+    }
+    lastPartialMs = throttle.elapsedMilliseconds;
+    final topDir = currentTopDir;
+    final children = _collapse([
+      for (final node in rootChildren) node.shallowCopy(),
+      if (topDir != null)
+        FileNode(
+          path: topDir,
+          name: _nameOf(topDir),
+          size: scannedBytes - bytesBeforeTopDir,
+          isFile: false,
+        ),
+    ]);
+    port.send(FileNode(
+      path: rootPath,
+      name: _nameOf(rootPath),
+      size: scannedBytes,
+      isFile: false,
+      children: children,
+    ));
+  }
+
   void reportProgress(String currentPath) {
+    reportPartial();
+
     if (throttle.elapsedMilliseconds - lastProgressMs < progressIntervalMs) {
       return;
     }
@@ -186,9 +256,9 @@ ScanResult _scanSync(String rootPath, SendPort port) {
     port.send(ScanProgress(itemCount: itemCount, currentPath: currentPath));
   }
 
-  FileNode scanDir(String dirPath) {
+  FileNode scanDir(String dirPath, {bool isRoot = false}) {
     int totalSize = 0;
-    List<FileNode> children = [];
+    final List<FileNode> children = isRoot ? rootChildren : [];
 
     List<FileSystemEntity> entities;
     try {
@@ -210,6 +280,7 @@ ScanResult _scanSync(String rootPath, SendPort port) {
         }
         fileCount++;
         totalSize += stat.size;
+        scannedBytes += stat.size;
         children.add(FileNode(
           path: entity.path,
           name: p.basename(entity.path),
@@ -218,7 +289,12 @@ ScanResult _scanSync(String rootPath, SendPort port) {
         ));
       } else if (entity is Directory) {
         folderCount++;
+        if (isRoot) {
+          currentTopDir = entity.path;
+          bytesBeforeTopDir = scannedBytes;
+        }
         final node = scanDir(entity.path);
+        if (isRoot) currentTopDir = null;
         totalSize += node.size;
         children.add(node);
       }
@@ -226,38 +302,16 @@ ScanResult _scanSync(String rootPath, SendPort port) {
       // we never traverse them, so directory cycles are impossible.
     }
 
-    children.sort((a, b) => b.size.compareTo(a.size));
-
-    // Collapse small items
-    if (children.length > maxItemsPerFolder) {
-      final topChildren = children.take(maxItemsPerFolder).toList();
-      final othersSize = children
-          .skip(maxItemsPerFolder)
-          .fold<int>(0, (sum, item) => sum + item.size);
-
-      if (othersSize > 0) {
-        topChildren.add(FileNode(
-          path: "",
-          name: "Others (${children.length - maxItemsPerFolder} items)",
-          size: othersSize,
-          isFile: true,
-          children: [],
-        ));
-      }
-      children = topChildren;
-    }
-
-    final baseName = p.basename(dirPath);
     return FileNode(
       path: dirPath,
-      name: baseName.isNotEmpty ? baseName : dirPath,
+      name: _nameOf(dirPath),
       size: totalSize,
       isFile: false,
-      children: children,
+      children: _collapse(children),
     );
   }
 
-  final rootNode = scanDir(rootPath);
+  final rootNode = scanDir(rootPath, isRoot: true);
   return ScanResult(
     rootNode: rootNode,
     fileCount: fileCount,
