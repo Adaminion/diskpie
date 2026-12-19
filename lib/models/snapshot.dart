@@ -1,4 +1,17 @@
+// 2026-12-18
+import 'package:intl/intl.dart';
+
 import '../scanner.dart';
+
+/// Suggested snapshot name: `pie_<folder>_<date>`, or `pie_root_<date>` for
+/// "/" and drive roots such as "C:\\".
+String defaultSnapshotName(String rootPath, String folderName, DateTime time) {
+  final isRoot = RegExp(r'^([a-zA-Z]:)?[\\/]*$').hasMatch(rootPath);
+  final folder = isRoot
+      ? 'root'
+      : folderName.replaceAll(RegExp(r'[<>:"/\\|?*]'), '_');
+  return 'pie_${folder}_${DateFormat('yyyyMMdd_HHmm').format(time)}';
+}
 
 class Snapshot {
   final String id;

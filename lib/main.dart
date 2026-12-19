@@ -1,4 +1,4 @@
-//2026-07-28
+// 2026-12-18
 import 'package:flutter/material.dart';
 import 'app_info.dart';
 import 'home_screen.dart';
@@ -40,6 +40,25 @@ class DiskPieApp extends StatelessWidget {
       theme: ThemeData(
         colorScheme: ColorScheme.fromSeed(seedColor: Colors.teal),
         useMaterial3: true,
+      ),
+      // Version overlay on every screen, dialogs included. Bottom-left,
+      // because the scan buttons sit bottom-right.
+      builder: (context, child) => Stack(
+        fit: StackFit.expand,
+        children: [
+          child!,
+          const Positioned(
+            left: 6,
+            bottom: 4,
+            child: IgnorePointer(
+              child: Text(
+                '$appVersion+$appBuild',
+                textDirection: TextDirection.ltr,
+                style: TextStyle(fontSize: 10, color: Colors.grey, decoration: TextDecoration.none),
+              ),
+            ),
+          ),
+        ],
       ),
       home: const HomeScreen(),
     );
